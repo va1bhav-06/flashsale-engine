@@ -31,6 +31,22 @@ public class Item {
         this.availableQuantity = totalQuantity;
     }
 
+    public void reserveStock(int quantity) {
+        if (quantity <= 0) {
+            throw new IllegalArgumentException("Quantity must be greater than zero");
+        }
+        if (this.availableQuantity < quantity) {
+            throw new IllegalStateException("Insufficient stock available");
+        }
+        this.availableQuantity -= quantity;
+    }
+
+    public void releaseStock(int quantity) {
+        if (quantity > 0) {
+            this.availableQuantity = Math.min(this.totalQuantity, this.availableQuantity + quantity);
+        }
+    }
+
     public Long getId() { return id; }
     public String getSku() { return sku; }
     public String getName() { return name; }

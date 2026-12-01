@@ -1,87 +1,133 @@
 package com.flashsale.engine.service;
 
-import com.flashsale.engine.domain.*;
-import com.flashsale.engine.repo.*;
+import com.flashsale.engine.domain.Booking;
+import com.flashsale.engine.domain.HoldStatus;
+import com.flashsale.engine.domain.Item;
+import com.flashsale.engine.domain.ReservationHold;
+import com.flashsale.engine.dto.ApiDtos.BookingResponse;
+import com.flashsale.engine.dto.ApiDtos.CreateHoldRequest;
+import com.flashsale.engine.dto.ApiDtos.CreateItemRequest;
+import com.flashsale.engine.dto.ApiDtos.HoldResponse;
+import com.flashsale.engine.dto.ApiDtos.ItemResponse;
+import com.flashsale.engine.repo.BookingRepository;
+import com.flashsale.engine.repo.ItemRepository;
+import com.flashsale.engine.repo.ReservationHoldRepository;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.time.Duration;
+import java.time.Clock;
 import java.time.Instant;
+import java.util.List;
 import java.util.NoSuchElementException;
 
 @Service
 public class ReservationService {
 
-    private static final Duration HOLD_TTL = Duration.ofMinutes(5);
-
-    private final ItemRepository itemRepo;
-    private final ReservationHoldRepository holdRepo;
-    private final BookingRepository bookingRepo;
+    private final ItemRepository itemRepository;
+    private final ReservationHoldRepository holdRepository;
+    private final BookingRepository bookingRepository;
+    private final Clock clock;
+    private final long holdTtlSeconds;
 
     public ReservationService(
-            ItemRepository itemRepo,
-            ReservationHoldRepository holdRepo,
-            BookingRepository bookingRepo
+            ItemRepository itemRepository,
+            ReservationHoldRepository holdRepository,
+            BookingRepository bookingRepository,
+            @Value("${flashsale.hold.ttl-seconds:60}") long holdTtlSeconds
     ) {
-        this.itemRepo = itemRepo;
-        this.holdRepo = holdRepo;
-        this.bookingRepo = bookingRepo;
+        this.itemRepository = itemRepository;
+        this.holdRepository = holdRepository;
+        this.bookingRepository = bookingRepository;
+        this.clock = Clock.systemUTC();
+        this.holdTtlSeconds = holdTtlSeconds;
     }
 
     @Transactional
-    public Item createItem(String sku, String name, int totalQuantity) {
-        if (totalQuantity < 0) {
-            throw new IllegalArgumentException("totalQuantity must be >= 0");
-        }
-        return itemRepo.save(new Item(sku, name, totalQuantity));
+    public ItemResponse createItem(CreateItemRequest request) {
+        Item item = new Item(request.sku(), request.name(), request.totalQuantity());
+        return ItemResponse.from(itemRepository.save(item));
     }
 
-    public Item getItem(Long itemId) {
-        return itemRepo.findById(itemId)
+    @Transactional(readOnly = true)
+    public ItemResponse getItem(Long itemId) {
+        Item item = itemRepository.findById(itemId)
                 .orElseThrow(() -> new NoSuchElementException("Item not found: " + itemId));
+        return ItemResponse.from(item);
     }
 
     @Transactional
-    public ReservationHold createHold(Long itemId, String userId, int quantity) {
-        if (quantity <= 0) {
-            throw new IllegalArgumentException("quantity must be > 0");
-        }
-        if (!itemRepo.existsById(itemId)) {
-            throw new NoSuchElementException("Item not found: " + itemId);
-        }
+    public HoldResponse createHold(CreateHoldRequest request) {
+        Instant now = Instant.now(clock);
+        Instant expiresAt = now.plusSeconds(holdTtlSeconds);
 
-        int updated = itemRepo.decrementAvailableIfEnough(itemId, quantity);
-        if (updated == 0) {
-            throw new IllegalStateException("Insufficient available stock for item " + itemId);
-        }
+        Item item = itemRepository.findByIdForUpdate(request.itemId())
+                .orElseThrow(() -> new NoSuchElementException("Item not found: " + request.itemId()));
 
-        Instant expiresAt = Instant.now().plus(HOLD_TTL);
+        item.reserveStock(request.quantity());
+
         ReservationHold hold = new ReservationHold(
-                itemId, userId, quantity, HoldStatus.ACTIVE, expiresAt
+                item.getId(),
+                request.userId(),
+                request.quantity(),
+                HoldStatus.ACTIVE,
+                expiresAt
         );
-        return holdRepo.save(hold);
+
+        return HoldResponse.from(holdRepository.save(hold));
     }
 
     @Transactional
-    public Booking confirmHold(Long holdId, String userId) {
-        ReservationHold hold = holdRepo.findById(holdId)
+    public BookingResponse confirmHold(Long holdId) {
+        Instant now = Instant.now(clock);
+
+        ReservationHold hold = holdRepository.findByIdForUpdate(holdId)
                 .orElseThrow(() -> new NoSuchElementException("Hold not found: " + holdId));
 
-        if (!hold.getUserId().equals(userId)) {
-            throw new IllegalStateException("Hold does not belong to user " + userId);
-        }
-        if (hold.getStatus() != HoldStatus.ACTIVE) {
-            throw new IllegalStateException("Hold is not ACTIVE: " + hold.getStatus());
-        }
-        if (Instant.now().isAfter(hold.getExpiresAt())) {
-            throw new IllegalStateException("Hold has expired");
+        // Idempotent retry: return existing booking without re-deducting stock
+        if (hold.getStatus() == HoldStatus.CONFIRMED) {
+            Booking existingBooking = bookingRepository.findByHoldId(holdId)
+                    .orElseThrow(() -> new IllegalStateException("Confirmed hold missing booking record: " + holdId));
+            return BookingResponse.from(existingBooking);
         }
 
-        hold.setStatus(HoldStatus.CONFIRMED);
-        holdRepo.save(hold);
+        if (hold.getStatus() == HoldStatus.EXPIRED || hold.isExpired(now)) {
+            if (hold.getStatus() == HoldStatus.ACTIVE) {
+                Item item = itemRepository.findByIdForUpdate(hold.getItemId())
+                        .orElseThrow(() -> new NoSuchElementException("Item not found: " + hold.getItemId()));
+                hold.markExpired();
+                item.releaseStock(hold.getQuantity());
+            }
+            throw new IllegalStateException("Hold is expired");
+        }
 
-        return bookingRepo.save(new Booking(
-                hold.getId(), hold.getItemId(), hold.getUserId(), hold.getQuantity()
-        ));
+        hold.markConfirmed();
+        Booking booking = new Booking(
+                hold.getId(),
+                hold.getItemId(),
+                hold.getUserId(),
+                hold.getQuantity()
+        );
+        return BookingResponse.from(bookingRepository.save(booking));
+    }
+
+    @Scheduled(fixedDelayString = "${flashsale.hold.cleanup-interval-ms:5000}")
+    @Transactional
+    public void releaseExpiredHolds() {
+        Instant now = Instant.now(clock);
+        List<ReservationHold> expiredHolds = holdRepository.findExpiredHolds(HoldStatus.ACTIVE, now);
+
+        for (ReservationHold hold : expiredHolds) {
+            Item item = itemRepository.findByIdForUpdate(hold.getItemId()).orElse(null);
+            ReservationHold lockedHold = holdRepository.findByIdForUpdate(hold.getId()).orElse(null);
+
+            if (lockedHold != null && lockedHold.getStatus() == HoldStatus.ACTIVE && lockedHold.isExpired(now)) {
+                lockedHold.markExpired();
+                if (item != null) {
+                    item.releaseStock(lockedHold.getQuantity());
+                }
+            }
+        }
     }
 }

@@ -40,6 +40,18 @@ public class ReservationHold {
         this.expiresAt = expiresAt;
     }
 
+    public boolean isExpired(Instant now) {
+        return !expiresAt.isAfter(now);
+    }
+
+    public void markExpired() {
+        this.status = HoldStatus.EXPIRED;
+    }
+
+    public void markConfirmed() {
+        this.status = HoldStatus.CONFIRMED;
+    }
+
     public Long getId() { return id; }
     public Long getItemId() { return itemId; }
     public String getUserId() { return userId; }
